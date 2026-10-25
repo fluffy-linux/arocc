@@ -6598,7 +6598,7 @@ const CallExpr = union(enum) {
                 },
                 .__builtin_complex => {
                     const last_param = args[args.len - 1].qt(&p.tree);
-                    if (last_param.isInvalid()) return .invalid;
+                    if (!last_param.is(p.comp, .float)) return .invalid;
                     return try last_param.toComplex(p.comp);
                 },
                 .__atomic_compare_exchange,
@@ -7097,7 +7097,7 @@ pub const Result = struct {
                     const b_child_qt = b.qt.get(p.comp, .pointer).?.child;
 
                     if (!a_child_qt.eql(b_child_qt, p.comp)) try p.err(tok, .incompatible_pointers, .{ a.qt, b.qt });
-                    if (a.qt.childType(p.comp).sizeofOrNull(p.comp) orelse 1 == 0) try p.err(tok, .subtract_pointers_zero_elem_size, .{a.qt.childType(p.comp)});
+                    if (a.qt.childType(p.comp).sizeofOrNull(p.comp) == 0) try p.err(tok, .subtract_pointers_zero_elem_size, .{a.qt.childType(p.comp)});
                     a.qt = p.comp.type_store.ptrdiff;
                 }
 
@@ -9770,7 +9770,7 @@ fn checkArithOverflowArg(p: *Parser, builtin_tok: TokenIndex, first_after: Token
 fn checkComplexArg(p: *Parser, builtin_tok: TokenIndex, first_after: TokenIndex, param_tok: TokenIndex, arg: *Result, idx: u32) !void {
     _ = builtin_tok;
     _ = first_after;
-    if (idx <= 1 and !arg.qt.isFloat(p.comp)) {
+    if (idx <= 1 and !arg.qt.is(p.comp, .float)) {
         try p.err(param_tok, .not_floating_type, .{arg.qt});
     } else if (idx == 1) {
         const prev_idx = p.list_buf.items[p.list_buf.items.len - 1];
