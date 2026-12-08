@@ -1572,7 +1572,7 @@ fn processSource(
             }) catch {};
         }
 
-        var render_errors: Ir.Renderer.ErrorList = .{};
+        var render_errors: Ir.Renderer.ErrorList = .empty;
         defer {
             for (render_errors.values()) |msg| gpa.free(msg);
             render_errors.deinit(gpa);
