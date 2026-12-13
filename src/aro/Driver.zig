@@ -1502,6 +1502,7 @@ fn processSource(
         tree.dump(.{
             .mode = try d.detectMode(stdout.file),
             .writer = &stdout.interface,
+            .style = .{},
         }) catch {};
     }
 
@@ -1569,6 +1570,7 @@ fn processSource(
             ir.dump(gpa, .{
                 .mode = try d.detectMode(stdout.file),
                 .writer = &stdout.interface,
+                .style = .{},
             }) catch {};
         }
 
