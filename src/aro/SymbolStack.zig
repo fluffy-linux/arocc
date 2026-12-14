@@ -3,13 +3,14 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const assert = std.debug.assert;
 
+const Compilation = @import("Compilation.zig");
 const Parser = @import("Parser.zig");
+const QualType = @import("TypeStore.zig").QualType;
 const StringId = @import("StringInterner.zig").StringId;
 const Tree = @import("Tree.zig");
 const Token = Tree.Token;
 const TokenIndex = Tree.TokenIndex;
 const Node = Tree.Node;
-const QualType = @import("TypeStore.zig").QualType;
 const Value = @import("Value.zig");
 
 const SymbolStack = @This();
@@ -41,8 +42,8 @@ scopes: std.ArrayList(Scope) = .empty,
 active_len: usize = 0,
 
 const Scope = struct {
-    vars: std.AutoHashMapUnmanaged(StringId, Symbol) = .empty,
-    tags: std.AutoHashMapUnmanaged(StringId, Symbol) = .empty,
+    vars: std.hash_map.Auto(StringId, Symbol) = .empty,
+    tags: std.hash_map.Auto(StringId, Symbol) = .empty,
 
     fn deinit(self: *Scope, allocator: Allocator) void {
         self.vars.deinit(allocator);
@@ -64,7 +65,7 @@ pub fn deinit(s: *SymbolStack, gpa: Allocator) void {
     s.* = undefined;
 }
 
-pub fn pushScope(s: *SymbolStack, p: *Parser) !void {
+pub fn pushScope(s: *SymbolStack, p: *Parser) Allocator.Error!void {
     if (s.active_len + 1 > s.scopes.items.len) {
         try s.scopes.append(p.comp.gpa, .{});
         s.active_len = s.scopes.items.len;
@@ -78,23 +79,12 @@ pub fn popScope(s: *SymbolStack) void {
     s.active_len -= 1;
 }
 
-pub fn findTypedef(s: *SymbolStack, p: *Parser, name: StringId, name_tok: TokenIndex, no_type_yet: bool) !?Symbol {
+pub fn findTypedef(s: *SymbolStack, name: StringId, no_type_yet: bool) Allocator.Error!?Symbol {
     const prev = s.lookup(name, .vars) orelse s.lookup(name, .tags) orelse return null;
     switch (prev.kind) {
         .typedef => return prev,
-        .@"struct" => {
+        .@"struct", .@"union", .@"enum" => {
             if (no_type_yet) return null;
-            try p.err(name_tok, .must_use_struct, .{p.tokSlice(name_tok)});
-            return prev;
-        },
-        .@"union" => {
-            if (no_type_yet) return null;
-            try p.err(name_tok, .must_use_union, .{p.tokSlice(name_tok)});
-            return prev;
-        },
-        .@"enum" => {
-            if (no_type_yet) return null;
-            try p.err(name_tok, .must_use_enum, .{p.tokSlice(name_tok)});
             return prev;
         },
         else => return null,
@@ -112,7 +102,7 @@ pub fn findTag(
     kind: Token.Id,
     name_tok: TokenIndex,
     next_tok_id: Token.Id,
-) !?Symbol {
+) Compilation.Error!?Symbol {
     // `tag Name;` should always result in a new type if in a new scope.
     const prev = (if (next_tok_id == .semicolon) s.get(name, .tags) else s.lookup(name, .tags)) orelse return null;
     switch (prev.kind) {
@@ -158,7 +148,7 @@ fn lookup(s: *SymbolStack, name: StringId, kind: ScopeKind) ?Symbol {
 
 /// Define a symbol in the innermost scope. Does not issue diagnostics or check correctness
 /// with regard to the C standard.
-pub fn define(s: *SymbolStack, allocator: Allocator, symbol: Symbol) !void {
+pub fn define(s: *SymbolStack, allocator: Allocator, symbol: Symbol) Allocator.Error!void {
     switch (symbol.kind) {
         .constexpr, .def, .decl, .enumeration, .typedef => {
             try s.scopes.items[s.active_len - 1].vars.put(allocator, symbol.name, symbol);
@@ -176,7 +166,7 @@ pub fn defineTypedef(
     qt: QualType,
     tok: TokenIndex,
     node: Node.Index,
-) !?Node.Index {
+) Compilation.Error!?Node.Index {
     var old_decl: ?Node.Index = null;
     if (s.get(name, .vars)) |prev| {
         switch (prev.kind) {
@@ -218,7 +208,7 @@ pub fn defineSymbol(
     node: Node.Index,
     val: Value,
     constexpr: bool,
-) !?Node.Index {
+) Compilation.Error!?Node.Index {
     var old_decl: ?Node.Index = null;
     if (s.get(name, .vars)) |prev| {
         switch (prev.kind) {
@@ -278,7 +268,7 @@ pub fn declareSymbol(
     qt: QualType,
     tok: TokenIndex,
     node: Node.Index,
-) !?Node.Index {
+) Compilation.Error!?Node.Index {
     var old_decl: ?Node.Index = null;
     if (s.get(name, .vars)) |prev| {
         switch (prev.kind) {
@@ -347,7 +337,7 @@ pub fn defineParam(
     qt: QualType,
     tok: TokenIndex,
     node: Node.Index,
-) !void {
+) Compilation.Error!void {
     if (s.get(name, .vars)) |prev| {
         switch (prev.kind) {
             .enumeration, .decl, .def, .constexpr => if (!prev.qt.isInvalid()) {
@@ -380,7 +370,7 @@ pub fn defineTag(
     name: StringId,
     kind: Token.Id,
     tok: TokenIndex,
-) !?Symbol {
+) Compilation.Error!?Symbol {
     const prev = s.get(name, .tags) orelse return null;
     switch (prev.kind) {
         .@"enum" => {
@@ -413,7 +403,7 @@ pub fn defineEnumeration(
     tok: TokenIndex,
     val: Value,
     node: Node.Index,
-) !void {
+) Compilation.Error!void {
     if (s.get(name, .vars)) |prev| {
         switch (prev.kind) {
             .enumeration => if (!prev.qt.isInvalid()) {

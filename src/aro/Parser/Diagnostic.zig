@@ -355,6 +355,12 @@ pub const duplicate_switch_case: Diagnostic = .{
     .kind = .@"error",
 };
 
+pub const case_value_overflow: Diagnostic = .{
+    .fmt = "overflow converting case value to switch condition type ({value} to {value})",
+    .kind = .warning,
+    .opt = .@"switch",
+};
+
 pub const multiple_default: Diagnostic = .{
     .fmt = "multiple default cases in the same switch",
     .kind = .@"error",
@@ -1127,6 +1133,31 @@ pub const shufflevector_negative_index: Diagnostic = .{
 
 pub const shufflevector_index_too_big: Diagnostic = .{
     .fmt = "index for __builtin_shufflevector must be less than the total number of vector elements",
+    .kind = .@"error",
+};
+
+pub const shuffle_arg_vectors: Diagnostic = .{
+    .fmt = "'__builtin_shuffle' argument must be a vector",
+    .kind = .@"error",
+};
+
+pub const shuffle_arg_match: Diagnostic = .{
+    .fmt = "first two arguments to '__builtin_shuffle' must have the same type",
+    .kind = .@"error",
+};
+
+pub const shuffle_mask: Diagnostic = .{
+    .fmt = "last argument to '__builtin_shuffle' must be an integer vector",
+    .kind = .@"error",
+};
+
+pub const shuffle_vector_len: Diagnostic = .{
+    .fmt = "argument vector and mask vector of '__builtin_shuffle' must have the same number of elements",
+    .kind = .@"error",
+};
+
+pub const shuffle_vector_elem_size: Diagnostic = .{
+    .fmt = "elements of argument vector and mask vector of '__builtin_shuffle' must have the same bit size",
     .kind = .@"error",
 };
 

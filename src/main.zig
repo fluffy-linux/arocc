@@ -60,13 +60,7 @@ pub fn main(init: process.Init.Minimal) u8 {
 
     var stderr_buf: [1024]u8 = undefined;
     var stderr = std.Io.File.stderr().writer(io, &stderr_buf);
-    var diagnostics: Diagnostics = .{
-        .output = .{ .to_writer = .{
-            .mode = std.Io.Terminal.Mode.detect(io, stderr.file, false, false) catch .no_color,
-            .writer = &stderr.interface,
-            .style = .{},
-        } },
-    };
+    var diagnostics: Diagnostics = .outputToFile(io, &stderr);
 
     var comp = Compilation.init(.{
         .gpa = gpa,
@@ -89,12 +83,12 @@ pub fn main(init: process.Init.Minimal) u8 {
     driver.main(aro_name, args, fast_exit, assembly_backend.genAsm) catch |er| switch (er) {
         error.OutOfMemory => {
             std.debug.print("out of memory\n", .{});
-            if (fast_exit) process.exit(1);
+            if (fast_exit) driver.exitWithCleanup(1);
             return 1;
         },
         error.FatalError => {
             driver.printDiagnosticsStats();
-            if (fast_exit) process.exit(1);
+            if (fast_exit) driver.exitWithCleanup(1);
             return 1;
         },
         error.Canceled => unreachable,

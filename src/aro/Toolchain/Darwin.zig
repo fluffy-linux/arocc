@@ -10,7 +10,7 @@ const Darwin = @This();
 sdk: Sdk,
 sdk_path: ?[]const u8 = null,
 
-pub fn defineSystemIncludes(self: *Darwin, tc: *Toolchain, includes: *std.ArrayList(Compilation.Include)) !void {
+pub fn defineSystemIncludes(self: *Darwin, tc: *Toolchain, includes: *std.ArrayList(Compilation.Include)) Compilation.Error!void {
     if (tc.opts.nostdinc) return;
 
     if (!tc.opts.nostdlibinc) {
@@ -82,13 +82,13 @@ const Sdk = union(enum) {
             var aw = std.Io.Writer.Allocating.init(gpa);
             defer aw.deinit();
             aw.writer.print("{any}", .{result.term}) catch return error.OutOfMemory;
-            try tc.err("{s} stopped unexpectedly: {}\n{s}", .{ pretty_cmd, aw.writer.buffered(), result.stderr });
+            try tc.err("{s} stopped unexpectedly: {s}\n{s}", .{ pretty_cmd, aw.writer.buffered(), result.stderr });
             return null;
         } else if (result.term.exited != 0) {
             var aw = std.Io.Writer.Allocating.init(gpa);
             defer aw.deinit();
             aw.writer.print("{any}", .{result.term.exited}) catch return error.OutOfMemory;
-            try tc.err("{s} exited with exit code {d}\n{s}", .{ pretty_cmd, aw.writer.buffered(), result.stderr });
+            try tc.err("{s} exited with exit code {s}\n{s}", .{ pretty_cmd, aw.writer.buffered(), result.stderr });
             return null;
         } else if (result.stderr.len > 0) {
             try tc.err("{s} stderr:\n{s}", .{ pretty_cmd, result.stderr });

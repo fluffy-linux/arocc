@@ -1,15 +1,16 @@
 const std = @import("std");
-const mem = std.mem;
-const path = std.Io.Dir.path;
-const Allocator = mem.Allocator;
 const assert = std.debug.assert;
+const mem = std.mem;
+const Allocator = mem.Allocator;
+const Io = std.Io;
+const path = Io.Dir.path;
 
 const Attribute = @import("Attribute.zig");
 const Builtins = @import("Builtins.zig");
 const Compilation = @import("Compilation.zig");
 const Error = Compilation.Error;
-const Diagnostics = @import("Diagnostics.zig");
 const DepFile = @import("DepFile.zig");
+const Diagnostics = @import("Diagnostics.zig");
 const features = @import("features.zig");
 const Hideset = @import("Hideset.zig");
 const Parser = @import("Preprocessor/Parser.zig");
@@ -250,9 +251,9 @@ add_expansion_nl: u32 = 0,
 include_depth: u8 = 0,
 counter: u32 = 0,
 expansion_source_loc: Source.Location = undefined,
-poisoned_identifiers: std.StringHashMapUnmanaged(void) = .empty,
+poisoned_identifiers: std.hash_map.String(void) = .empty,
 /// Map from Source.Id to macro name in the `#ifndef` condition which guards the source, if any
-include_guards: std.AutoHashMapUnmanaged(Source.Id, []const u8) = .empty,
+include_guards: std.hash_map.Auto(Source.Id, []const u8) = .empty,
 
 /// Store `keyword_define` and `keyword_undef` tokens.
 /// Used to implement preprocessor debug dump options
@@ -273,7 +274,7 @@ hideset: Hideset,
 
 /// Epoch used for __DATE__, __TIME__, and possibly __TIMESTAMP__
 source_epoch: SourceEpoch,
-m_times: std.AutoHashMapUnmanaged(Source.Id, u64) = .empty,
+m_times: std.hash_map.Auto(Source.Id, u64) = .empty,
 
 /// The dependency file tracking all includes and embeds.
 dep_file: ?*DepFile = null,
@@ -309,7 +310,7 @@ pub const InitOptions = struct {
     };
 };
 
-pub fn init(comp: *Compilation, options: InitOptions) !Preprocessor {
+pub fn init(comp: *Compilation, options: InitOptions) Error!Preprocessor {
     const source_epoch: SourceEpoch = options.source_epoch orelse (comp.environment.sourceEpoch(comp.io) catch |er| switch (er) {
         error.InvalidEpoch => blk: {
             const diagnostic: Diagnostic = .invalid_source_epoch;
@@ -344,7 +345,7 @@ fn addBuiltinMacro(pp: *Preprocessor, name: []const u8, builtin_kind: Macro.Buil
     });
 }
 
-pub fn addBuiltinMacros(pp: *Preprocessor) !void {
+pub fn addBuiltinMacros(pp: *Preprocessor) Allocator.Error!void {
     try pp.addBuiltinMacro("__has_attribute", .{ .func = .has_attribute });
     try pp.addBuiltinMacro("__has_c_attribute", .{ .func = .has_c_attribute });
     try pp.addBuiltinMacro("__has_declspec_attribute", .{ .func = .has_declspec_attribute });
@@ -532,7 +533,7 @@ pub fn tokenize(pp: *Preprocessor, source: Source) Error!Token {
     }
 }
 
-pub fn addIncludeStart(pp: *Preprocessor, source: Source.Id) !void {
+pub fn addIncludeStart(pp: *Preprocessor, source: Source.Id) Error!void {
     if (pp.linemarkers == .none) return;
     try pp.addToken(.{ .id = .include_start, .loc = .{
         .id = source,
@@ -541,7 +542,7 @@ pub fn addIncludeStart(pp: *Preprocessor, source: Source.Id) !void {
     } });
 }
 
-pub fn addIncludeResume(pp: *Preprocessor, source: Source.Id, offset: u32, line: u32) !void {
+pub fn addIncludeResume(pp: *Preprocessor, source: Source.Id, offset: u32, line: u32) Error!void {
     if (pp.linemarkers == .none) return;
     try pp.addToken(.{ .id = .include_resume, .loc = .{
         .id = source,
@@ -555,6 +556,7 @@ fn invalidTokenDiagnostic(tok_id: Token.Id) Diagnostic {
         .unterminated_string_literal => .unterminated_string_literal_warning,
         .empty_char_literal => .empty_char_literal_warning,
         .unterminated_char_literal => .unterminated_char_literal_warning,
+        .unterminated_comment => .unterminated_comment,
         else => unreachable,
     };
 }
@@ -650,34 +652,14 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                         if (overflowed)
                             return pp.fatal(directive, "too many #if nestings", .{});
 
-                        const macro_name = (try pp.expectMacroName(&tokenizer)) orelse continue;
-                        try pp.expectNl(&tokenizer);
-                        if (pp.defines.get(macro_name) != null) {
-                            if_context.set(.until_endif);
-                            if (pp.verbose) {
-                                pp.verboseLog(directive, "entering then branch of #ifdef", .{});
-                            }
-                        } else {
-                            if_context.set(.until_else);
-                            try pp.skip(&tokenizer, .until_else);
-                            if (pp.verbose) {
-                                pp.verboseLog(directive, "entering else branch of #ifdef", .{});
-                            }
-                        }
+                        try pp.macroConditional(&tokenizer, &if_context, .defined, directive, "#ifdef");
                     },
                     .keyword_ifndef => {
                         const overflowed = if_context.increment();
                         if (overflowed)
                             return pp.fatal(directive, "too many #if nestings", .{});
 
-                        const macro_name = (try pp.expectMacroName(&tokenizer)) orelse continue;
-                        try pp.expectNl(&tokenizer);
-                        if (pp.defines.get(macro_name) == null) {
-                            if_context.set(.until_endif);
-                        } else {
-                            if_context.set(.until_else);
-                            try pp.skip(&tokenizer, .until_else);
-                        }
+                        try pp.macroConditional(&tokenizer, &if_context, .not_defined, directive, "#ifndef");
                     },
                     .keyword_elif => {
                         if (if_context.level == 0) {
@@ -718,30 +700,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                             guard_name = null;
                         }
                         switch (if_context.get()) {
-                            .until_else => {
-                                const macro_name = try pp.expectMacroName(&tokenizer);
-                                if (macro_name == null) {
-                                    if_context.set(.until_else);
-                                    try pp.skip(&tokenizer, .until_else);
-                                    if (pp.verbose) {
-                                        pp.verboseLog(directive, "entering else branch of #elifdef", .{});
-                                    }
-                                } else {
-                                    try pp.expectNl(&tokenizer);
-                                    if (pp.defines.get(macro_name.?) != null) {
-                                        if_context.set(.until_endif);
-                                        if (pp.verbose) {
-                                            pp.verboseLog(directive, "entering then branch of #elifdef", .{});
-                                        }
-                                    } else {
-                                        if_context.set(.until_else);
-                                        try pp.skip(&tokenizer, .until_else);
-                                        if (pp.verbose) {
-                                            pp.verboseLog(directive, "entering else branch of #elifdef", .{});
-                                        }
-                                    }
-                                }
-                            },
+                            .until_else => try pp.macroConditional(&tokenizer, &if_context, .defined, directive, "#elifdef"),
                             .until_endif => try pp.skip(&tokenizer, .until_endif),
                             .until_endif_seen_else => {
                                 try pp.err(directive, .elifdef_after_else, .{});
@@ -761,30 +720,7 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                             guard_name = null;
                         }
                         switch (if_context.get()) {
-                            .until_else => {
-                                const macro_name = try pp.expectMacroName(&tokenizer);
-                                if (macro_name == null) {
-                                    if_context.set(.until_else);
-                                    try pp.skip(&tokenizer, .until_else);
-                                    if (pp.verbose) {
-                                        pp.verboseLog(directive, "entering else branch of #elifndef", .{});
-                                    }
-                                } else {
-                                    try pp.expectNl(&tokenizer);
-                                    if (pp.defines.get(macro_name.?) == null) {
-                                        if_context.set(.until_endif);
-                                        if (pp.verbose) {
-                                            pp.verboseLog(directive, "entering then branch of #elifndef", .{});
-                                        }
-                                    } else {
-                                        if_context.set(.until_else);
-                                        try pp.skip(&tokenizer, .until_else);
-                                        if (pp.verbose) {
-                                            pp.verboseLog(directive, "entering else branch of #elifndef", .{});
-                                        }
-                                    }
-                                }
-                            },
+                            .until_else => try pp.macroConditional(&tokenizer, &if_context, .not_defined, directive, "#elifndef"),
                             .until_endif => try pp.skip(&tokenizer, .until_endif),
                             .until_endif_seen_else => {
                                 try pp.err(directive, .elifdef_after_else, .{});
@@ -821,11 +757,10 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                             try pp.err(directive, .endif_without_if, .{});
                             continue;
                         } else if (if_context.level == 1) {
-                            const saved_tokenizer = tokenizer;
-                            defer tokenizer = saved_tokenizer;
+                            var tmp_tokenizer = tokenizer;
 
-                            var next = tokenizer.nextNoWS();
-                            while (next.id == .nl) : (next = tokenizer.nextNoWS()) {}
+                            var next = tmp_tokenizer.nextNoWS();
+                            while (next.id == .nl) : (next = tmp_tokenizer.nextNoWS()) {}
                             if (next.id != .eof) guard_name = null;
                         }
                         if_context.decrement();
@@ -878,15 +813,21 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                     },
                     .keyword_line => {
                         // #line number "file"
+                        const marker_kind: []const u8 = "#line";
+
                         const digits = tokenizer.nextNoWS();
                         if (digits.id != .pp_num) try pp.err(digits, .line_simple_digit, .{});
                         const new_line = std.fmt.parseInt(u32, pp.tokSlice(digits), 10) catch null;
-                        if (new_line == null) try pp.err(digits, .line_invalid_number, .{"#line"});
+                        if (new_line == null) try pp.err(digits, .line_invalid_number, .{marker_kind});
 
                         if (digits.id == .eof or digits.id == .nl) continue;
                         const name = tokenizer.nextNoWS();
                         if (name.id == .eof or name.id == .nl) continue;
-                        if (name.id != .string_literal) try pp.err(name, .line_invalid_filename, .{});
+                        if (name.id != .string_literal) {
+                            try pp.err(name, .line_invalid_filename, .{marker_kind});
+                            skipToNl(&tokenizer);
+                            continue;
+                        }
                         try pp.expectNl(&tokenizer);
 
                         if (new_line) |line| tokenizer.line = line;
@@ -900,13 +841,19 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
                     },
                     .pp_num => {
                         // # number "file" flags
+                        const marker_kind: []const u8 = "line marker";
+
                         const new_line = std.fmt.parseInt(u32, pp.tokSlice(directive), 10) catch null;
-                        if (new_line == null) try pp.err(directive, .line_invalid_number, .{"line marker"});
+                        if (new_line == null) try pp.err(directive, .line_invalid_number, .{marker_kind});
 
                         // if not, emit `GNU line marker directive requires a simple digit sequence`
                         const name = tokenizer.nextNoWS();
                         if (name.id == .eof or name.id == .nl) continue;
-                        if (name.id != .string_literal) try pp.err(name, .line_invalid_filename, .{});
+                        if (name.id != .string_literal) {
+                            try pp.err(name, .line_invalid_filename, .{marker_kind});
+                            skipToNl(&tokenizer);
+                            continue;
+                        }
 
                         var marker_id: Token.Id = .linemarker;
                         var source_kind: Source.Kind = .user;
@@ -1001,6 +948,38 @@ fn preprocessExtra(pp: *Preprocessor, source: Source) MacroError!TokenWithExpans
     }
 }
 
+fn macroConditional(
+    pp: *Preprocessor,
+    tokenizer: *Tokenizer,
+    if_context: *IfContext,
+    kind: enum { defined, not_defined },
+    directive: RawToken,
+    log_name: []const u8,
+) !void {
+    const macro_name = (try pp.expectMacroName(tokenizer)) orelse {
+        if_context.set(.until_else);
+        try pp.skip(tokenizer, .until_else);
+        if (pp.verbose) {
+            pp.verboseLog(directive, "entering else branch of {s}", .{log_name});
+        }
+        return;
+    };
+    try pp.expectNl(tokenizer);
+
+    if ((pp.defines.get(macro_name) != null) == (kind == .defined)) {
+        if_context.set(.until_endif);
+        if (pp.verbose) {
+            pp.verboseLog(directive, "entering then branch of {s}", .{log_name});
+        }
+    } else {
+        if_context.set(.until_else);
+        try pp.skip(tokenizer, .until_else);
+        if (pp.verbose) {
+            pp.verboseLog(directive, "entering else branch of {s}", .{log_name});
+        }
+    }
+}
+
 fn evalPragma(pp: *Preprocessor, name_tok: TokenWithExpansionLocs, pragma_start: Tree.TokenIndex) !void {
     const pragma_tok = pp.tokens.get(pragma_start);
     assert(pragma_tok.id == .keyword_pragma);
@@ -1036,7 +1015,7 @@ fn tokFromRaw(raw: RawToken) TokenWithExpansionLocs {
 
 pub const Diagnostic = @import("Preprocessor/Diagnostic.zig");
 
-pub fn err(pp: *const Preprocessor, loc: anytype, diagnostic: Diagnostic, args: anytype) Compilation.Error!void {
+pub fn err(pp: *const Preprocessor, loc: anytype, diagnostic: Diagnostic, args: anytype) Error!void {
     if (pp.diagnostics.effectiveKind(diagnostic) == .off) return;
     const old_suppress_system = pp.diagnostics.state.suppress_system_headers;
     defer pp.diagnostics.state.suppress_system_headers = old_suppress_system;
@@ -1044,7 +1023,7 @@ pub fn err(pp: *const Preprocessor, loc: anytype, diagnostic: Diagnostic, args: 
 
     var bfa_buf: [1024]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, pp.comp.gpa);
-    var allocating: std.Io.Writer.Allocating = .init(bfa.allocator());
+    var allocating: Io.Writer.Allocating = .init(bfa.allocator());
     defer allocating.deinit();
 
     Diagnostics.formatArgs(&allocating.writer, diagnostic.fmt, args) catch return error.OutOfMemory;
@@ -1071,10 +1050,10 @@ pub fn err(pp: *const Preprocessor, loc: anytype, diagnostic: Diagnostic, args: 
     }, true);
 }
 
-fn fatal(pp: *Preprocessor, raw: RawToken, comptime fmt: []const u8, args: anytype) Compilation.Error {
+fn fatal(pp: *Preprocessor, raw: RawToken, comptime fmt: []const u8, args: anytype) Error {
     var bfa_buf: [1024]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, pp.comp.gpa);
-    var allocating: std.Io.Writer.Allocating = .init(bfa.allocator());
+    var allocating: Io.Writer.Allocating = .init(bfa.allocator());
     defer allocating.deinit();
 
     Diagnostics.formatArgs(&allocating.writer, fmt, args) catch return error.OutOfMemory;
@@ -1090,7 +1069,7 @@ fn fatal(pp: *Preprocessor, raw: RawToken, comptime fmt: []const u8, args: anyty
     unreachable;
 }
 
-fn fatalNotFound(pp: *Preprocessor, tok: TokenWithExpansionLocs, filename: []const u8) Compilation.Error {
+fn fatalNotFound(pp: *Preprocessor, tok: TokenWithExpansionLocs, filename: []const u8) Error {
     const old = pp.diagnostics.state.fatal_errors;
     pp.diagnostics.state.fatal_errors = true;
     defer pp.diagnostics.state.fatal_errors = old;
@@ -1116,7 +1095,7 @@ fn verboseLog(pp: *Preprocessor, raw: RawToken, comptime fmt: []const u8, args: 
     const line_col = source.lineCol(.{ .id = raw.source, .line = raw.line, .byte_offset = raw.start });
 
     var stderr_buf: [4096]u8 = undefined;
-    var stderr = std.Io.File.stderr().writer(pp.comp.io, &stderr_buf);
+    var stderr = Io.File.stderr().writer(pp.comp.io, &stderr_buf);
     const w = &stderr.interface;
 
     w.print("{s}:{d}:{d}: ", .{ source.path, line_col.line_no, line_col.col }) catch return;
@@ -2291,10 +2270,11 @@ fn nextBufToken(
             // FIXME these tokens may be retokenized and the diagnostics duplicated
             switch (raw_tok.id) {
                 .nl => pp.add_expansion_nl += 1,
-                .unterminated_string_literal, .unterminated_char_literal, .empty_char_literal => |tag| {
-                    try pp.err(raw_tok, invalidTokenDiagnostic(tag), .{});
-                },
-                .unterminated_comment => try pp.err(raw_tok, .unterminated_comment, .{}),
+                .unterminated_string_literal,
+                .unterminated_char_literal,
+                .empty_char_literal,
+                .unterminated_comment,
+                => |tag| try pp.err(raw_tok, invalidTokenDiagnostic(tag), .{}),
                 else => {
                     if (raw_tok.id.isMacroIdentifier() and pp.poisoned_identifiers.get(pp.tokSlice(raw_tok)) != null) {
                         try pp.err(raw_tok, .poisoned_identifier, .{});
@@ -3249,7 +3229,7 @@ fn embed(pp: *Preprocessor, tokenizer: *Tokenizer) MacroError!void {
 
     const Range = EmbedArgIterator.Range;
 
-    var limit: ?std.Io.Limit = null;
+    var limit: ?Io.Limit = null;
     var prefix: ?Range = null;
     var suffix: ?Range = null;
     var if_empty: ?Range = null;
@@ -3555,7 +3535,7 @@ fn include(pp: *Preprocessor, tokenizer: *Tokenizer, which: Compilation.WhichInc
     try pp.addIncludeResume(next.source, next.end, next.line);
 }
 
-pub fn addToken(pp: *Preprocessor, tok_arg: TokenWithExpansionLocs) !void {
+pub fn addToken(pp: *Preprocessor, tok_arg: TokenWithExpansionLocs) Error!void {
     const gpa = pp.comp.gpa;
     const tok = try pp.unescapeUcn(tok_arg);
     if (tok.expansion_locs) |expansion_locs| {
@@ -3571,13 +3551,13 @@ pub fn addTokenAssumeCapacity(pp: *Preprocessor, tok: TokenWithExpansionLocs) vo
     pp.tokens.appendAssumeCapacity(.{ .id = tok.id, .loc = tok.loc });
 }
 
-pub fn ensureTotalTokenCapacity(pp: *Preprocessor, capacity: usize) !void {
+pub fn ensureTotalTokenCapacity(pp: *Preprocessor, capacity: usize) Allocator.Error!void {
     const gpa = pp.comp.gpa;
     try pp.tokens.ensureTotalCapacity(gpa, capacity);
     try pp.expansion_entries.ensureTotalCapacity(gpa, capacity);
 }
 
-pub fn ensureUnusedTokenCapacity(pp: *Preprocessor, capacity: usize) !void {
+pub fn ensureUnusedTokenCapacity(pp: *Preprocessor, capacity: usize) Allocator.Error!void {
     const gpa = pp.comp.gpa;
     try pp.tokens.ensureUnusedCapacity(gpa, capacity);
     try pp.expansion_entries.ensureUnusedCapacity(gpa, capacity);
@@ -3639,12 +3619,26 @@ fn findIncludeFilenameToken(
         }
     }
 
+    const source_str = switch (first.id) {
+        .string_literal, .macro_string => true,
+        .unterminated_string_literal,
+        .unterminated_char_literal,
+        .empty_char_literal,
+        .unterminated_comment,
+        => |tag| {
+            try pp.err(first, invalidTokenDiagnostic(tag), .{});
+            try pp.err(first, .expected_filename, .{});
+            return error.InvalidInclude;
+        },
+        .whitespace, .comment => unreachable,
+        else => if (first.id.isMacroIdentifier()) false else {
+            try pp.err(first, .expected_filename, .{});
+            return error.InvalidInclude;
+        },
+    };
+
     const gpa = pp.comp.gpa;
     const source_tok = tokFromRaw(first);
-    const source_str = switch (source_tok.id) {
-        .string_literal, .macro_string => true,
-        else => false,
-    };
 
     pp.top_expansion_buf.items.len = 0;
     defer if (embed_args == null) for (pp.top_expansion_buf.items) |tok| TokenWithExpansionLocs.free(tok.expansion_locs, gpa);
@@ -3657,12 +3651,11 @@ fn findIncludeFilenameToken(
             switch (tok.id) {
                 .whitespace => tok.id = .macro_ws,
                 .nl => tok.id = .eof,
-                .unterminated_string_literal, .unterminated_char_literal, .empty_char_literal => |tag| {
-                    try pp.err(tok, invalidTokenDiagnostic(tag), .{});
-                },
-                .unterminated_comment => {
-                    try pp.err(tok, .unterminated_comment, .{});
-                },
+                .unterminated_string_literal,
+                .unterminated_char_literal,
+                .empty_char_literal,
+                .unterminated_comment,
+                => |tag| try pp.err(tok, invalidTokenDiagnostic(tag), .{}),
                 else => {
                     if (tok.id.isMacroIdentifier() and pp.poisoned_identifiers.get(pp.tokSlice(tok)) != null) {
                         try pp.err(tok, .poisoned_identifier, .{});
@@ -3744,7 +3737,7 @@ fn findIncludeSource(pp: *Preprocessor, tokenizer: *Tokenizer, first: RawToken, 
 
 fn printLinemarker(
     pp: *Preprocessor,
-    w: *std.Io.Writer,
+    w: *Io.Writer,
     line_no: u32,
     source: Source,
     start_resume: enum(u8) { start, @"resume", none },
@@ -3786,7 +3779,7 @@ pub const DumpMode = enum {
 /// Pretty-print the macro define or undef at location `loc`.
 /// We re-tokenize the directive because we are printing a macro that may have the same name as one in
 /// `pp.defines` but a different definition (due to being #undef'ed and then redefined)
-fn prettyPrintMacro(pp: *Preprocessor, w: *std.Io.Writer, loc: Source.Location, parts: enum { name_only, name_and_body }) !void {
+fn prettyPrintMacro(pp: *Preprocessor, w: *Io.Writer, loc: Source.Location, parts: enum { name_only, name_and_body }) !void {
     const source = pp.comp.getSource(loc.id);
     var tokenizer: Tokenizer = .{
         .buf = source.buf,
@@ -3825,7 +3818,7 @@ fn prettyPrintMacro(pp: *Preprocessor, w: *std.Io.Writer, loc: Source.Location, 
     }
 }
 
-fn prettyPrintMacrosOnly(pp: *Preprocessor, w: *std.Io.Writer) !void {
+fn prettyPrintMacrosOnly(pp: *Preprocessor, w: *Io.Writer) !void {
     for (pp.defines.values()) |macro| {
         if (macro.isBuiltin()) continue;
 
@@ -3837,7 +3830,7 @@ fn prettyPrintMacrosOnly(pp: *Preprocessor, w: *std.Io.Writer) !void {
 }
 
 /// Pretty print tokens and try to preserve whitespace.
-pub fn prettyPrintTokens(pp: *Preprocessor, w: *std.Io.Writer, macro_dump_mode: DumpMode) !void {
+pub fn prettyPrintTokens(pp: *Preprocessor, w: *Io.Writer, macro_dump_mode: DumpMode) Io.Writer.Error!void {
     if (macro_dump_mode == .macros_only) {
         return pp.prettyPrintMacrosOnly(w);
     }
@@ -3972,7 +3965,7 @@ fn fmtEscapes(bytes: []const u8) FmtEscapes {
 }
 const FmtEscapes = struct {
     bytes: []const u8,
-    pub fn format(ctx: FmtEscapes, w: *std.Io.Writer) !void {
+    pub fn format(ctx: FmtEscapes, w: *Io.Writer) Io.Writer.Error!void {
         for (ctx.bytes) |byte| switch (byte) {
             '\n' => try w.writeAll("\\n"),
             '\r' => try w.writeAll("\\r"),
@@ -4009,7 +4002,7 @@ test "Preserve pragma tokens sometimes" {
             const eof = try pp.preprocess(test_runner_macros);
             try pp.addToken(eof);
 
-            var allocating: std.Io.Writer.Allocating = .init(gpa);
+            var allocating: Io.Writer.Allocating = .init(gpa);
             defer allocating.deinit();
 
             try pp.prettyPrintTokens(&allocating.writer, .result_only);

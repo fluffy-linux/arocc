@@ -20,7 +20,8 @@ const Target = @import("Target.zig");
 const Toolchain = @import("Toolchain.zig");
 const Tree = @import("Tree.zig");
 
-const AsmCodeGenFn = fn (target: std.Target, tree: *const Tree) Compilation.Error!Assembly;
+pub const AsmCodeGenError = Compilation.Error || error{UnsupportedArchitecture};
+const AsmCodeGenFn = fn (target: std.Target, tree: *const Tree) AsmCodeGenError!Assembly;
 
 pub const Linker = enum {
     ld,
@@ -68,6 +69,7 @@ verbose_pp: bool = false,
 verbose_ir: bool = false,
 verbose_linker_args: bool = false,
 verbose_search_path: bool = false,
+verbose_layout: bool = false,
 apple_kext: bool = false,
 mkernel: bool = false,
 mabicalls: ?bool = null,
@@ -258,6 +260,7 @@ pub const usage =
     \\  --verbose-pp            Dump preprocessor state
     \\  --verbose-ir            Dump ir to stdout
     \\  --verbose-linker-args   Dump linker args to stdout
+    \\  --verbose-layout        Dump record layouts to stdout
     \\
     \\
 ;
@@ -736,6 +739,8 @@ pub fn parseArgs(
                 d.verbose_ir = true;
             } else if (mem.eql(u8, arg, "--verbose-linker-args")) {
                 d.verbose_linker_args = true;
+            } else if (mem.eql(u8, arg, "--verbose-layout")) {
+                d.verbose_layout = true;
             } else if (mem.eql(u8, arg, "-C") or mem.eql(u8, arg, "--comments")) {
                 d.comp.langopts.preserve_comments = true;
                 comment_arg = arg;
@@ -1024,7 +1029,7 @@ fn parseTarget(
     }
 
     if (m_args.len != 0) {
-        var llvm_to_index: std.StringHashMapUnmanaged(std.Target.Cpu.Feature.Set.Index) = .empty;
+        var llvm_to_index: std.hash_map.String(std.Target.Cpu.Feature.Set.Index) = .empty;
         defer llvm_to_index.deinit(d.comp.gpa);
 
         const features = arch.allFeaturesList();
@@ -1377,7 +1382,7 @@ fn getOutFileName(d: *Driver, source: Source, buf: *[std.fs.max_name_bytes]u8) !
 
 fn invokeAssembler(d: *Driver, tc: *Toolchain, input_path: []const u8, output_path: []const u8) !void {
     var assembler_path_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const assembler_path = try tc.getAssemblerPath(&assembler_path_buf);
+    const assembler_path = tc.getAssemblerPath(&assembler_path_buf);
     const argv = [_][]const u8{ assembler_path, input_path, "-o", output_path };
 
     var child = std.process.spawn(d.comp.io, .{
@@ -1506,6 +1511,15 @@ fn processSource(
         }) catch {};
     }
 
+    if (d.verbose_layout) {
+        var stdout = std.Io.File.stdout().writer(io, &writer_buf);
+        comp.dumpRecordLayouts(.{
+            .mode = try d.detectMode(stdout.file),
+            .writer = &stdout.interface,
+            .style = .{},
+        }) catch {};
+    }
+
     d.printDiagnosticsStats();
 
     if (d.diagnostics.errors != prev_total) {
@@ -1533,7 +1547,14 @@ fn processSource(
             .{},
         );
 
-        const assembly = try asm_fn(comp.target.toZigTarget(), &tree);
+        const target = comp.target.toZigTarget();
+        const assembly = asm_fn(target, &tree) catch |asm_err| switch (asm_err) {
+            error.UnsupportedArchitecture => return d.fatal(
+                "assembly code generation is not supported for {s}",
+                .{@tagName(target.cpu.arch)},
+            ),
+            else => |comp_err| return comp_err,
+        };
         defer assembly.deinit(gpa);
 
         if (d.only_preprocess_and_compile) {
@@ -1671,7 +1692,7 @@ pub fn invokeLinker(d: *Driver, tc: *Toolchain, comptime fast_exit: bool) Compil
     if (fast_exit) d.exitWithCleanup(0);
 }
 
-fn exitWithCleanup(d: *Driver, code: u8) noreturn {
+pub fn exitWithCleanup(d: *Driver, code: u8) noreturn {
     for (d.link_objects.items[d.link_objects.items.len - d.temp_file_count ..]) |obj| {
         std.Io.Dir.deleteFileAbsolute(d.comp.io, obj) catch {};
     }

@@ -221,8 +221,8 @@ pub const Suffix = enum {
             if (len != buf.len) continue;
 
             for (parts) |part| {
-                std.ascii.lowerString(scratch[0..part.len], part);
                 const lower = scratch[0..part.len];
+                std.ascii.lowerString(lower, part);
                 if (mem.find(u8, buf, part) == null and mem.find(u8, buf, lower) == null) continue :top;
             }
             if (tag.isMSVCExtension() and !allow_msvc_extensions) continue;
@@ -322,7 +322,7 @@ pub const Parser = struct {
         suffix: Suffix,
     };
 
-    pub fn parse(p: *Parser) !Result {
+    pub fn parse(p: *Parser) (Compilation.Error || error{ParsingFailed})!Result {
         const buf = p.literal;
         const allow_fixed_size_int_suffixes = p.comp.langopts.allowFixedSizedIntSuffixes();
         const prefix = Prefix.fromString(buf, allow_fixed_size_int_suffixes);

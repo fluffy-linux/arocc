@@ -54,7 +54,7 @@ const Map = @This();
 
 attributes: std.MultiArrayList(Repr) = .empty,
 extra: std.ArrayList(u32) = .empty,
-decl_attrs: std.AutoHashMapUnmanaged(Tree.Node.Index, struct { u32, u32 }) = .empty,
+decl_attrs: std.hash_map.Auto(Tree.Node.Index, struct { u32, u32 }) = .empty,
 
 pub const Ref = enum(u32) { _ };
 
@@ -65,7 +65,7 @@ pub fn deinit(map: *Map, gpa: mem.Allocator) void {
     map.* = undefined;
 }
 
-pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) !Ref {
+pub fn put(map: *Map, gpa: mem.Allocator, attribute: Attribute) mem.Allocator.Error!Ref {
     var repr: Repr = .{
         .tag = undefined,
         .data = attribute.tok,

@@ -45,7 +45,7 @@ symbols: std.ArrayList(Symbol) = .empty,
 ret_nodes: std.ArrayList(Ir.Inst.Phi.Input) = .empty,
 phi_nodes: std.ArrayList(Ir.Inst.Phi.Input) = .empty,
 record_elem_buf: std.ArrayList(Interner.Ref) = .empty,
-record_cache: std.AutoHashMapUnmanaged(QualType, Interner.Ref) = .empty,
+record_cache: std.hash_map.Auto(QualType, Interner.Ref) = .empty,
 cond_dummy_ty: ?Interner.Ref = null,
 bool_invert: bool = false,
 bool_end_label: Ir.Ref = .none,
@@ -874,6 +874,9 @@ fn genExpr(c: *CodeGen, node_index: Node.Index) Error!Ir.Ref {
         .sizeof_expr,
         .builtin_va_arg_pack,
         .builtin_va_arg_pack_len,
+        .builtin_convertvector,
+        .builtin_shufflevector,
+        .builtin_shuffle,
         => return c.fail("TODO CodeGen.genExpr {t}\n", .{node}),
         .codegen_diagnostic => |diagnostic| {
             try c.comp.diagnostics.addWithLocation(c.comp, .{

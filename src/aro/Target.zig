@@ -1874,6 +1874,10 @@ pub fn cTypeBitSize(target: *const Target, c_type: std.Target.CType) u16 {
     return target.toZigTarget().cTypeBitSize(c_type).?;
 }
 
+pub fn cTypeByteSize(target: *const Target, c_type: std.Target.CType) u16 {
+    return target.toZigTarget().cTypeByteSize(c_type).?;
+}
+
 pub fn cTypeAlignment(target: *const Target, c_type: std.Target.CType) u16 {
     return target.toZigTarget().cTypeAlignment(c_type).?;
 }
@@ -1887,7 +1891,11 @@ pub fn standardDynamicLinkerPath(target: *const Target) std.Target.DynamicLinker
 /// Poplates `abi`, `glibc_version`, `musl_version` and `android_api_level` fields of `result`.
 ///
 /// If given `version_string` will be populated when `InvalidAbiVersion` or `InvalidApiVerson` is returned.
-pub fn parseAbi(result: *std.Target.Query, text: []const u8, version_string: ?*[]const u8) !void {
+pub fn parseAbi(
+    result: *std.Target.Query,
+    text: []const u8,
+    version_string: ?*[]const u8,
+) error{ UnknownAbi, InvalidAbiVersion, InvalidApiVersion }!void {
     const abi, const version_text = for (text, 0..) |c, i| switch (c) {
         '0'...'9' => {
             if (parseAbiName(text[0..i])) |abi| {
@@ -1993,7 +2001,11 @@ pub fn parseVersion(ver: []const u8) error{ InvalidVersion, Overflow }!std.Seman
 /// Poplates `os_tag`, `os_version_min` and `os_version_max` fields of `result`.
 ///
 /// If given `version_string` will be populated when `InvalidOsVersion` is returned.
-pub fn parseOs(result: *std.Target.Query, text: []const u8, version_string: ?*[]const u8) !void {
+pub fn parseOs(
+    result: *std.Target.Query,
+    text: []const u8,
+    version_string: ?*[]const u8,
+) error{ UnknownOs, InvalidOsVersion }!void {
     const checkOs = struct {
         fn checkOs(os_text: []const u8) ?Os.Tag {
             const os_is_native = mem.eql(u8, os_text, "native");

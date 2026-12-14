@@ -1,4 +1,5 @@
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 
 const Interner = @import("backend").Interner;
 
@@ -108,7 +109,7 @@ pub const TokenWithExpansionLocs = struct {
         return locs[0..i];
     }
 
-    pub fn addExpansionLocation(tok: *TokenWithExpansionLocs, gpa: std.mem.Allocator, new: []const Source.Location) !void {
+    pub fn addExpansionLocation(tok: *TokenWithExpansionLocs, gpa: Allocator, new: []const Source.Location) Allocator.Error!void {
         if (new.len == 0 or tok.id == .whitespace or tok.id == .macro_ws or tok.id == .placemarker) return;
         var list: std.ArrayList(Source.Location) = .empty;
         defer {
@@ -152,7 +153,7 @@ pub const TokenWithExpansionLocs = struct {
         }
     }
 
-    pub fn free(expansion_locs: ?[*]Source.Location, gpa: std.mem.Allocator) void {
+    pub fn free(expansion_locs: ?[*]Source.Location, gpa: Allocator) void {
         const locs = expansion_locs orelse return;
         var i: usize = 0;
         while (locs[i].id.index != .unused) : (i += 1) {}
@@ -160,14 +161,14 @@ pub const TokenWithExpansionLocs = struct {
         gpa.free(locs[0 .. i + 1]);
     }
 
-    pub fn dupe(tok: TokenWithExpansionLocs, gpa: std.mem.Allocator) !TokenWithExpansionLocs {
+    pub fn dupe(tok: TokenWithExpansionLocs, gpa: Allocator) Allocator.Error!TokenWithExpansionLocs {
         var copy = tok;
         copy.expansion_locs = null;
         try copy.addExpansionLocation(gpa, tok.expansionSlice());
         return copy;
     }
 
-    pub fn checkMsEof(tok: TokenWithExpansionLocs, source: Source, comp: *Compilation) !void {
+    pub fn checkMsEof(tok: TokenWithExpansionLocs, source: Source, comp: *Compilation) Compilation.Error!void {
         std.debug.assert(tok.id == .eof);
         if (source.buf.len > tok.loc.byte_offset and source.buf[tok.loc.byte_offset] == 0x1A) {
             const diagnostic: Compilation.Diagnostic = .ctrl_z_eof;
@@ -187,7 +188,7 @@ pub const TokenWithExpansionLocs = struct {
 };
 
 pub const TokenIndex = u32;
-pub const ValueMap = std.AutoHashMapUnmanaged(Node.Index, Value);
+pub const ValueMap = std.hash_map.Auto(Node.Index, Value);
 
 const Tree = @This();
 
@@ -327,6 +328,7 @@ pub const Node = union(enum) {
     builtin_choose_expr: Conditional,
     builtin_convertvector: Convertvector,
     builtin_shufflevector: Shufflevector,
+    builtin_shuffle: Shuffle,
     builtin_va_arg_pack: VaArgPack,
     builtin_va_arg_pack_len: VaArgPack,
 
@@ -729,6 +731,14 @@ pub const Node = union(enum) {
         lhs: Node.Index,
         rhs: Node.Index,
         indexes: []const Node.Index,
+    };
+
+    pub const Shuffle = struct {
+        builtin_tok: TokenIndex,
+        qt: QualType,
+        vec0: Node.Index,
+        vec1: ?Node.Index,
+        mask: Node.Index,
     };
 
     pub const VaArgPack = struct {
@@ -1900,6 +1910,24 @@ pub const Node = union(enum) {
                         .indexes = @ptrCast(tree.extra.items[node_data[1] + 2 ..][0..node_data[2]]),
                     },
                 },
+                .builtin_shuffle => .{
+                    .builtin_shuffle = .{
+                        .builtin_tok = node_tok,
+                        .qt = @bitCast(node_data[0]),
+                        .vec0 = @fromBackingInt(node_data[1]),
+                        .vec1 = null,
+                        .mask = @fromBackingInt(node_data[2]),
+                    },
+                },
+                .builtin_shuffle_two => .{
+                    .builtin_shuffle = .{
+                        .builtin_tok = node_tok,
+                        .qt = @bitCast(node_data[0]),
+                        .vec0 = @fromBackingInt(node_data[1]),
+                        .vec1 = @fromBackingInt(tree.extra.items[node_data[2]]),
+                        .mask = @fromBackingInt(tree.extra.items[node_data[2] + 1]),
+                    },
+                },
                 .builtin_va_arg_pack => .{
                     .builtin_va_arg_pack = .{
                         .builtin_tok = node_tok,
@@ -2255,6 +2283,8 @@ pub const Node = union(enum) {
             builtin_types_compatible_p,
             builtin_convertvector,
             builtin_shufflevector,
+            builtin_shuffle,
+            builtin_shuffle_two,
             builtin_va_arg_pack,
             builtin_va_arg_pack_len,
             array_init_expr,
@@ -2287,13 +2317,13 @@ pub const Node = union(enum) {
     }
 };
 
-pub fn addNode(tree: *Tree, node: Node) !Node.Index {
+pub fn addNode(tree: *Tree, node: Node) Allocator.Error!Node.Index {
     const index = try tree.nodes.addOne(tree.comp.gpa);
     try tree.setNode(node, index);
     return @fromBackingInt(@intCast(index));
 }
 
-pub fn setNode(tree: *Tree, node: Node, index: usize) !void {
+pub fn setNode(tree: *Tree, node: Node, index: usize) Allocator.Error!void {
     var repr: Node.Repr = undefined;
     switch (node) {
         .empty_decl => |empty| {
@@ -3132,6 +3162,19 @@ pub fn setNode(tree: *Tree, node: Node, index: usize) !void {
             tree.extra.appendAssumeCapacity(@backingInt(builtin.lhs));
             tree.extra.appendAssumeCapacity(@backingInt(builtin.rhs));
             tree.extra.appendSliceAssumeCapacity(@ptrCast(builtin.indexes));
+        },
+        .builtin_shuffle => |builtin| {
+            repr.data[0] = @bitCast(builtin.qt);
+            repr.tok = builtin.builtin_tok;
+            if (builtin.vec1) |vec1| {
+                repr.tag = .builtin_shuffle_two;
+                repr.data[1] = @backingInt(builtin.vec0);
+                repr.data[2], _ = try tree.addExtra(&.{ vec1, builtin.mask });
+            } else {
+                repr.tag = .builtin_shuffle;
+                repr.data[1] = @backingInt(builtin.vec0);
+                repr.data[2] = @backingInt(builtin.mask);
+            }
         },
         .builtin_va_arg_pack => |builtin| {
             repr.tag = .builtin_va_arg_pack;
@@ -3980,6 +4023,21 @@ fn dumpNode(
                     try tree.dumpNode(index, level + delta, term);
                 }
             }
+        },
+        .builtin_shuffle => |shuffle| {
+            try w.splatByteAll(' ', level + half);
+            try w.writeAll("vec0:\n");
+            try tree.dumpNode(shuffle.vec0, level + delta, term);
+
+            if (shuffle.vec1) |vec1| {
+                try w.splatByteAll(' ', level + half);
+                try w.writeAll("vec1:\n");
+                try tree.dumpNode(vec1, level + delta, term);
+            }
+
+            try w.splatByteAll(' ', level + half);
+            try w.writeAll("mask:\n");
+            try tree.dumpNode(shuffle.mask, level + delta, term);
         },
         .builtin_va_arg_pack, .builtin_va_arg_pack_len => {},
         .if_stmt => |@"if"| {

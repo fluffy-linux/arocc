@@ -3,6 +3,7 @@ const mem = std.mem;
 const Allocator = mem.Allocator;
 const assert = std.debug.assert;
 const big = std.math.big;
+const Io = std.Io;
 
 const Attribute = @import("Attribute.zig");
 const Builtins = @import("Builtins.zig");
@@ -55,6 +56,7 @@ const Switch = struct {
     default: ?TokenIndex = null,
     ranges: std.ArrayList(Range) = .empty,
     qt: QualType,
+    unpromoted_qt: QualType,
     comp: *const Compilation,
 
     const Range = struct {
@@ -62,6 +64,27 @@ const Switch = struct {
         last: Value,
         tok: TokenIndex,
     };
+
+    fn coerceCase(s: *const Switch, p: *Parser, item: *Result, tok: TokenIndex) Error!void {
+        if (s.qt.isInvalid() or s.unpromoted_qt.isInvalid() or item.qt.isInvalid() or
+            !s.qt.isRealInt(p.comp) or !item.qt.isRealInt(p.comp) or
+            s.unpromoted_qt.hasIncompleteSize(p.comp))
+        {
+            return item.coerce(p, s.qt, tok, .assign);
+        }
+
+        try item.valueConversion(p);
+        const unpromoted_qt = if (s.unpromoted_qt.get(p.comp, .@"enum")) |enum_ty| enum_ty.tag.? else s.unpromoted_qt;
+        if (item.val.opt_ref != .none and unpromoted_qt.bitSizeof(p.comp) < item.qt.bitSizeof(p.comp)) {
+            var converted = item.*;
+            if (try converted.val.roundTrip(item.qt, unpromoted_qt, p.comp) == .changed) {
+                try p.err(tok, .case_value_overflow, .{ item.*, converted });
+            }
+        }
+
+        // Truncation is diagnosed against the unpromoted type above.
+        try item.castToIntExtra(p, s.qt, tok, null);
+    }
 
     fn add(s: *Switch, first: Value, last: Value, tok: TokenIndex) !?Range {
         for (s.ranges.items) |range| {
@@ -232,7 +255,7 @@ fn checkIdentifierCodepointWarnings(p: *Parser, codepoint: u21, loc: Source.Loca
     const prev_total = p.diagnostics.total;
     var bfa_buf: [1024]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, p.comp.gpa);
-    var allocating: std.Io.Writer.Allocating = .init(bfa.allocator());
+    var allocating: Io.Writer.Allocating = .init(bfa.allocator());
     defer allocating.deinit();
 
     if (!char_info.isC99IdChar(codepoint)) {
@@ -449,7 +472,7 @@ pub fn err(p: *Parser, tok_i: TokenIndex, diagnostic: Diagnostic, args: anytype)
 
     var bfa_buf: [1024]u8 = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, p.comp.gpa);
-    var allocating: std.Io.Writer.Allocating = .init(bfa.allocator());
+    var allocating: Io.Writer.Allocating = .init(bfa.allocator());
     defer allocating.deinit();
 
     p.formatArgs(&allocating.writer, diagnostic.fmt, args) catch return error.OutOfMemory;
@@ -471,7 +494,7 @@ pub fn err(p: *Parser, tok_i: TokenIndex, diagnostic: Diagnostic, args: anytype)
     }, p.pp.expansionSlice(tok_i), true);
 }
 
-fn formatArgs(p: *Parser, w: *std.Io.Writer, fmt: []const u8, args: anytype) !void {
+fn formatArgs(p: *Parser, w: *Io.Writer, fmt: []const u8, args: anytype) !void {
     var i: usize = 0;
     inline for (comptime std.meta.fieldNames(@TypeOf(args))) |arg_name| {
         const arg = @field(args, arg_name);
@@ -499,13 +522,13 @@ fn formatArgs(p: *Parser, w: *std.Io.Writer, fmt: []const u8, args: anytype) !vo
     try w.writeAll(fmt[i..]);
 }
 
-fn formatTokenId(w: *std.Io.Writer, fmt: []const u8, tok_id: Tree.Token.Id) !usize {
+fn formatTokenId(w: *Io.Writer, fmt: []const u8, tok_id: Tree.Token.Id) !usize {
     const i = Diagnostics.templateIndex(w, fmt, "{tok_id}");
     try w.writeAll(tok_id.symbol());
     return i;
 }
 
-fn formatQualType(p: *Parser, w: *std.Io.Writer, fmt: []const u8, qt: QualType) !usize {
+fn formatQualType(p: *Parser, w: *Io.Writer, fmt: []const u8, qt: QualType) !usize {
     const i = Diagnostics.templateIndex(w, fmt, "{qt}");
     try w.writeByte('\'');
     try qt.print(p.comp, w);
@@ -524,7 +547,7 @@ fn formatQualType(p: *Parser, w: *std.Io.Writer, fmt: []const u8, qt: QualType) 
     return i;
 }
 
-fn formatResult(p: *Parser, w: *std.Io.Writer, fmt: []const u8, res: Result) !usize {
+fn formatResult(p: *Parser, w: *Io.Writer, fmt: []const u8, res: Result) !usize {
     const i = Diagnostics.templateIndex(w, fmt, "{value}");
     switch (res.val.opt_ref) {
         .none => try w.writeAll("(none)"),
@@ -540,7 +563,7 @@ fn formatResult(p: *Parser, w: *std.Io.Writer, fmt: []const u8, res: Result) !us
     return i;
 }
 
-fn formatAttributeName(w: *std.Io.Writer, fmt: []const u8, attr: anytype) !usize {
+fn formatAttributeName(w: *Io.Writer, fmt: []const u8, attr: anytype) !usize {
     const i = Diagnostics.templateIndex(w, fmt, "{at}");
 
     try w.writeByte('\'');
@@ -563,7 +586,7 @@ const Normalized = struct {
         return .{ .str = str };
     }
 
-    pub fn format(ctx: Normalized, w: *std.Io.Writer, fmt: []const u8) !usize {
+    pub fn format(ctx: Normalized, w: *Io.Writer, fmt: []const u8) Io.Writer.Error!usize {
         const i = Diagnostics.templateIndex(w, fmt, "{normalized}");
         var it: std.unicode.Utf8Iterator = .{
             .bytes = ctx.str,
@@ -597,7 +620,7 @@ const Codepoint = struct {
         return .{ .codepoint = codepoint };
     }
 
-    pub fn format(ctx: Codepoint, w: *std.Io.Writer, fmt: []const u8) !usize {
+    pub fn format(ctx: Codepoint, w: *Io.Writer, fmt: []const u8) Io.Writer.Error!usize {
         const i = Diagnostics.templateIndex(w, fmt, "{codepoint}");
         try w.print("{X:0>4}", .{ctx.codepoint});
         return i;
@@ -611,7 +634,7 @@ const Escaped = struct {
         return .{ .str = str };
     }
 
-    pub fn format(ctx: Escaped, w: *std.Io.Writer, fmt: []const u8) !usize {
+    pub fn format(ctx: Escaped, w: *Io.Writer, fmt: []const u8) Io.Writer.Error!usize {
         const i = Diagnostics.templateIndex(w, fmt, "{s}");
         try std.zig.stringEscape(ctx.str, w);
         return i;
@@ -627,7 +650,7 @@ pub fn Choices(comptime E: type) type {
             return .{ .choices = choices, .quote = quote };
         }
 
-        pub fn format(ctx: @This(), w: *std.Io.Writer, fmt: []const u8) !usize {
+        pub fn format(ctx: @This(), w: *Io.Writer, fmt: []const u8) Io.Writer.Error!usize {
             const i = Diagnostics.templateIndex(w, fmt, "{choices}");
 
             for (ctx.choices, 0..) |choice, choice_i| {
@@ -659,7 +682,7 @@ pub const ChoicesStr = struct {
         return .{ .choices = choices, .quote = quote };
     }
 
-    pub fn format(ctx: @This(), w: *std.Io.Writer, fmt: []const u8) !usize {
+    pub fn format(ctx: @This(), w: *Io.Writer, fmt: []const u8) Io.Writer.Error!usize {
         const i = Diagnostics.templateIndex(w, fmt, "{choices}");
 
         for (ctx.choices, 0..) |choice, choice_i| {
@@ -683,17 +706,7 @@ pub fn todo(p: *Parser, msg: []const u8) Error {
     return error.ParsingFailed;
 }
 
-pub fn removeNull(p: *Parser, str: Value) !Value {
-    const strings_top = p.strings.items.len;
-    defer p.strings.items.len = strings_top;
-    {
-        const bytes = p.comp.interner.get(str.ref()).bytes;
-        try p.strings.appendSlice(p.comp.gpa, bytes[0 .. bytes.len - 1]);
-    }
-    return Value.intern(p.comp, .{ .bytes = p.strings.items[strings_top..] });
-}
-
-pub fn errValueChanged(p: *Parser, tok_i: TokenIndex, diagnostic: Diagnostic, res: Result, old_val: Value, int_qt: QualType) !void {
+pub fn errValueChanged(p: *Parser, tok_i: TokenIndex, diagnostic: Diagnostic, res: Result, old_val: Value, int_qt: QualType) Compilation.Error!void {
     const zero_str = if (res.val.isZero(p.comp)) "non-zero " else "";
     const old_res: Result = .{
         .node = undefined,
@@ -743,7 +756,7 @@ fn codegenDiagnostic(p: *Parser, usage_tok: TokenIndex, diagnostic: Diagnostic, 
 
     var bfa_buf: [1024]u8 align(4) = undefined;
     var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, p.comp.gpa);
-    var allocating: std.Io.Writer.Allocating = .initAligned(bfa.allocator(), .of(u32));
+    var allocating: Io.Writer.Allocating = .initAligned(bfa.allocator(), .of(u32));
     defer allocating.deinit();
 
     p.formatArgs(&allocating.writer, diagnostic.fmt, args) catch return error.OutOfMemory;
@@ -800,7 +813,7 @@ pub fn setTentativeDeclDefinition(p: *Parser, tentative_decl: Node.Index, defini
 /// Resolves file-scope tentative definitions, then clears definition fields of
 /// declarations that were not defined.
 fn finalizeTentativeDefinitions(p: *Parser) Allocator.Error!void {
-    var finalized: std.AutoHashMapUnmanaged(StringId, void) = .empty;
+    var finalized: std.hash_map.Auto(StringId, void) = .empty;
     defer finalized.deinit(p.comp.gpa);
 
     const tags = p.tree.nodes.items(.tag);
@@ -1441,6 +1454,10 @@ fn decl(p: *Parser, kind: enum { simple, full }) Error!bool {
         _ = try p.expectToken(.semicolon);
 
         missing_decl: {
+            if (decl_spec.qt.isInvalid() or decl_spec.qt.isAuto()) {
+                try p.err(first_tok, .missing_declaration, .{});
+                return true;
+            }
             if (decl_spec.qt.type(p.comp) == .typeof) {
                 // we follow GCC and clang's behavior here
                 try p.err(first_tok, .missing_declaration, .{});
@@ -1806,7 +1823,7 @@ const StaticAsssertMessage = struct {
     req_end: u32,
 };
 
-fn staticAssertMessage(p: *Parser, cond: Node.Index, maybe_message: ?Result, allocating: *std.Io.Writer.Allocating) !StaticAsssertMessage {
+fn staticAssertMessage(p: *Parser, cond: Node.Index, maybe_message: ?Result, allocating: *Io.Writer.Allocating) !StaticAsssertMessage {
     const w = &allocating.writer;
 
     try w.writeAll(" due to requirement '");
@@ -1846,7 +1863,7 @@ fn staticAssertEvaluationNote(p: *Parser, node: Node.Index, requirement: []const
     };
     var note_bfa_buf: [1024]u8 = undefined;
     var note_bfa: std.heap.BufferFirstAllocator = .init(&note_bfa_buf, p.comp.gpa);
-    var note_allocating: std.Io.Writer.Allocating = .init(note_bfa.allocator());
+    var note_allocating: Io.Writer.Allocating = .init(note_bfa.allocator());
     defer note_allocating.deinit();
 
     const lhs_val = p.tree.value_map.get(bin.lhs) orelse return;
@@ -1919,7 +1936,7 @@ fn staticAssert(p: *Parser) Error!bool {
         if (!res.val.toBool(p.comp)) {
             var bfa_buf: [1024]u8 = undefined;
             var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, gpa);
-            var allocating: std.Io.Writer.Allocating = .init(bfa.allocator());
+            var allocating: Io.Writer.Allocating = .init(bfa.allocator());
             defer allocating.deinit();
 
             const message = p.staticAssertMessage(res.node, str, &allocating) catch return error.OutOfMemory;
@@ -2761,8 +2778,14 @@ fn typeSpec(p: *Parser, builder: *TypeStore.Builder) Error!bool {
                 if (declspec_found) {
                     interned_name = try p.comp.internString(p.tokSlice(p.tok_i));
                 }
-                const typedef = (try p.syms.findTypedef(p, interned_name, p.tok_i, builder.type != .none)) orelse break;
+                const typedef = (try p.syms.findTypedef(interned_name, builder.type != .none)) orelse break;
                 p.markUsed(typedef.node);
+                switch (typedef.kind) {
+                    .@"struct" => try p.err(p.tok_i, .must_use_struct, .{p.tokSlice(p.tok_i)}),
+                    .@"union" => try p.err(p.tok_i, .must_use_union, .{p.tokSlice(p.tok_i)}),
+                    .@"enum" => try p.err(p.tok_i, .must_use_enum, .{p.tokSlice(p.tok_i)}),
+                    else => {},
+                }
                 if (!builder.combineTypedef(typedef.qt)) break;
             },
             .keyword_bit_int => {
@@ -3113,41 +3136,10 @@ fn recordDeclItem(p: *Parser) Error!void {
 fn recordDecl(p: *Parser) Error!bool {
     const gpa = p.comp.gpa;
 
-    var warn_missing_declaration = true;
-    const base_qt: QualType = blk: {
-        const start = p.tok_i;
-        var builder: TypeStore.Builder = .{ .parser = p };
-        while (true) {
-            if (try p.typeSpec(&builder)) continue;
-            const id = p.tok_ids[p.tok_i];
-            switch (id) {
-                .keyword_auto => {
-                    if (!p.comp.langopts.standard.atLeast(.c23)) break;
-
-                    try p.err(p.tok_i, .c23_auto_not_allowed, .{if (p.record.kind == .keyword_struct) "struct member" else "union member"});
-                    try builder.combine(.c23_auto, p.tok_i);
-                },
-                .keyword_auto_type => {
-                    try p.err(p.tok_i, .auto_type_extension, .{});
-                    try p.err(p.tok_i, .auto_type_not_allowed, .{if (p.record.kind == .keyword_struct) "struct member" else "union member"});
-                    try builder.combine(.auto_type, p.tok_i);
-                },
-                .identifier, .extended_identifier => {
-                    if (builder.type != .none) break;
-                    try p.err(p.tok_i, .unknown_type_name, .{p.tokSlice(p.tok_i)});
-                    builder.type = .{ .other = .invalid };
-                    warn_missing_declaration = false;
-                },
-                else => break,
-            }
-            p.tok_i += 1;
-            break;
-        }
-        if (p.tok_i == start) return false;
-        break :blk switch (builder.type) {
-            .auto_type, .c23_auto => .invalid,
-            else => try builder.finish(),
-        };
+    const base_qt: QualType, const warn_missing_declaration = blk: {
+        const err_start = p.diagnostics.errors;
+        const qt = (try p.specQual(.record_field)) orelse return false;
+        break :blk .{ if (qt.isAuto()) .invalid else qt, p.diagnostics.errors == err_start };
     };
 
     try p.attributeSpecifier();
@@ -3326,29 +3318,64 @@ fn recordDecl(p: *Parser) Error!bool {
     return true;
 }
 
+const SpecQualKind = enum {
+    /// If a typename can appear in the same place as an expression
+    /// invalid specifiers cannot be handled until a type specifier has been parsed.
+    start_with_type_spec,
+    /// If a type name is expected invalid qualifiers can be handled immediately.
+    typename_expected,
+    /// Same as `typename_expected` but adds an extra warning about auto types.
+    record_field,
+};
+
 /// specQual : typeSpec+
-fn specQual(p: *Parser, start_with_type_spec: bool) Error!?QualType {
+fn specQual(p: *Parser, kind: SpecQualKind) Error!?QualType {
     var builder: TypeStore.Builder = .{ .parser = p };
     var any = false;
 
     // If a typename can appear in the same place as an expression
     // a non-type specifier should cause an expected expression error.
-    if (start_with_type_spec) {
+    if (kind == .start_with_type_spec) {
         if (!try p.typeSpec(&builder)) return null;
         any = true;
     }
 
+    var warned_auto = false;
     while (true) {
         switch (p.tok_ids[p.tok_i]) {
             .keyword_auto_type => {
+                if (kind == .record_field and !warned_auto) {
+                    try p.err(p.tok_i, .auto_type_not_allowed, .{if (p.record.kind == .keyword_struct) "struct member" else "union member"});
+                    warned_auto = true;
+                }
+                try p.err(p.tok_i, .auto_type_extension, .{});
                 try builder.combine(.auto_type, p.tok_i); // always invalid
                 p.tok_i += 1;
+                any = true;
                 continue;
             },
             .keyword_auto => if (p.comp.langopts.standard.atLeast(.c23)) {
+                if (kind == .record_field and !warned_auto) {
+                    try p.err(p.tok_i, .c23_auto_not_allowed, .{if (p.record.kind == .keyword_struct) "struct member" else "union member"});
+                    warned_auto = true;
+                }
                 try builder.combine(.c23_auto, p.tok_i); // always invalid
                 p.tok_i += 1;
+                any = true;
                 continue;
+            },
+            .identifier, .extended_identifier => if (!any) {
+                const interned_name = try p.comp.internString(p.tokSlice(p.tok_i));
+
+                if (interned_name != p.string_ids.declspec_id and
+                    (try p.syms.findTypedef(interned_name, false)) == null)
+                {
+                    try p.err(p.tok_i, .unknown_type_name, .{p.tokSlice(p.tok_i)});
+                    builder.type = .{ .other = .invalid };
+                    p.tok_i += 1;
+                    any = true;
+                    continue;
+                }
             },
             else => {},
         }
@@ -3414,7 +3441,7 @@ fn enumSpec(p: *Parser) Error!QualType {
 
         const fixed_attr_state = p.wip_attrs.state(true);
         defer p.wip_attrs.restore(fixed_attr_state);
-        const fixed = (try p.specQual(false)) orelse {
+        const fixed = (try p.specQual(.typename_expected)) orelse {
             if (p.record.kind != .invalid) {
                 // This is a bit field.
                 p.tok_i -= 1;
@@ -3424,6 +3451,15 @@ fn enumSpec(p: *Parser) Error!QualType {
             try p.err(colon, .enum_fixed, .{});
             break :fixed .int;
         };
+        if (fixed.isInvalid()) break :fixed .int;
+        if (fixed.isAutoType()) {
+            try p.err(ty_start, .auto_type_not_allowed, .{"enum's underlying type"});
+            break :fixed .int;
+        }
+        if (fixed.isC23Auto()) {
+            try p.err(ty_start, .c23_auto_not_allowed, .{"enum's underlying type"});
+            break :fixed .int;
+        }
 
         var final = try p.wip_attrs.applyTypeAttrs(p, fixed);
         try p.diagnoseIgnoredAttrs();
@@ -4205,6 +4241,8 @@ fn declarator(
             // QualType.base inlined here because of potential
             // .declarator_combine.
             if (cur._index == .declarator_combine) break;
+            if (cur.isInvalid()) break;
+            if (cur.isAuto()) break;
             switch (cur.type(p.comp)) {
                 .typeof => |typeof_ty| cur = typeof_ty.base,
                 .typedef => |typedef_ty| cur = typedef_ty.base,
@@ -4532,11 +4570,11 @@ fn paramDecls(p: *Parser) Error!?[]Type.Func.Param {
 
 /// typeName : specQual abstractDeclarator
 fn typeName(p: *Parser) Error!?QualType {
-    return p.typeNameExtra(true);
+    return p.typeNameExtra(.start_with_type_spec);
 }
 
 fn expectTypeName(p: *Parser, closing: Token.Id) Error!QualType {
-    return (try p.typeNameExtra(false)) orelse {
+    return (try p.typeNameExtra(.typename_expected)) orelse {
         try p.err(p.tok_i, .expected_type, .{});
         p.skipTo(closing);
         p.tok_i -= 1;
@@ -4544,11 +4582,19 @@ fn expectTypeName(p: *Parser, closing: Token.Id) Error!QualType {
     };
 }
 
-fn typeNameExtra(p: *Parser, start_with_type_spec: bool) Error!?QualType {
+fn typeNameExtra(p: *Parser, kind: SpecQualKind) Error!?QualType {
     const attr_state = p.wip_attrs.state(true);
     defer p.wip_attrs.restore(attr_state);
 
-    var qt = (try p.specQual(start_with_type_spec)) orelse return null;
+    const start = p.tok_i;
+    var qt = (try p.specQual(kind)) orelse return null;
+    if (qt.isAutoType()) {
+        try p.err(start, .auto_type_not_allowed, .{"type name"});
+        qt = .invalid;
+    } else if (qt.isC23Auto()) {
+        try p.err(start, .c23_auto_not_allowed, .{"type name"});
+        qt = .invalid;
+    }
     qt = try p.wip_attrs.applyTypeAttrs(p, qt);
     if (try p.declarator(qt, .abstract)) |abstract_d| {
         if (abstract_d.old_style_func) |tok_i| try p.err(tok_i, .invalid_old_style_params, .{});
@@ -4700,14 +4746,14 @@ fn designation(p: *Parser, il: *InitList, init_qt: QualType, index_list: *IndexL
     var cur_il = il;
     while (true) {
         if (p.eatToken(.l_bracket)) |l_bracket| {
-            const array_ty = cur_qt.get(p.comp, .array) orelse {
-                try p.err(l_bracket, .invalid_array_designator, .{cur_qt});
-                return error.ParsingFailed;
-            };
             const expr_tok = p.tok_i;
             const index_res = try p.integerConstExpr(.gnu_folding_extension);
             try p.expectClosing(l_bracket, .r_bracket);
             if (cur_qt.isInvalid()) continue;
+            const array_ty = cur_qt.get(p.comp, .array) orelse {
+                try p.err(l_bracket, .invalid_array_designator, .{cur_qt});
+                return error.ParsingFailed;
+            };
 
             if (index_res.val.opt_ref == .none) {
                 try p.err(expr_tok, .expected_integer_constant_expr, .{});
@@ -5593,7 +5639,6 @@ fn assembly(p: *Parser, kind: enum { global, decl_label, stmt }) Error!?Node.Ind
     const res = switch (kind) {
         .decl_label => blk: {
             const asm_str = try p.asmStr();
-            // const str = try p.removeNull(asm_str.val);
 
             try p.wip_attrs.addKeyword(p, asm_tok, &.{asm_str});
             break :blk asm_str.node;
@@ -5677,7 +5722,7 @@ fn attributedStmt(p: *Parser, check_unused: bool) Error!Node.Index {
         const l_paren = try p.expectToken(.l_paren);
         try p.syms.pushScope(p);
         defer p.syms.popScope();
-        const opt_init, const cond = try p.selectionHeader(.scalar);
+        const opt_init, const cond, _ = try p.selectionHeader(.scalar);
         try p.expectClosing(l_paren, .r_paren);
 
         const then_body = try p.stmt(true);
@@ -5708,12 +5753,13 @@ fn attributedStmt(p: *Parser, check_unused: bool) Error!Node.Index {
         const l_paren = try p.expectToken(.l_paren);
         try p.syms.pushScope(p);
         defer p.syms.popScope();
-        const opt_init, const cond = try p.selectionHeader(.int);
+        const opt_init, const cond, const unpromoted_qt = try p.selectionHeader(.int);
         try p.expectClosing(l_paren, .r_paren);
 
         const old_switch = p.@"switch";
         var @"switch": Switch = .{
             .qt = cond.qt(&p.tree),
+            .unpromoted_qt = unpromoted_qt,
             .comp = p.comp,
         };
         p.@"switch" = &@"switch";
@@ -5940,7 +5986,7 @@ fn declStmt(p: *Parser) Error!?Node.Index {
 /// : expr
 /// | decl expr
 /// | decl = initializer
-fn selectionHeader(p: *Parser, kind: enum { scalar, int }) Error!struct { ?Node.Index, Node.Index } {
+fn selectionHeader(p: *Parser, kind: enum { scalar, int }) Error!struct { ?Node.Index, Node.Index, QualType } {
     const decl_buf_top = p.decl_buf.items.len;
     defer p.decl_buf.items.len = decl_buf_top;
     const first = p.tok_i;
@@ -5969,9 +6015,10 @@ fn selectionHeader(p: *Parser, kind: enum { scalar, int }) Error!struct { ?Node.
     var opt_cond = try p.expr();
     if (expect_expr) _ = try p.expectResult(opt_cond);
 
-    const cond = if (opt_cond) |*cond| cond: {
+    const cond, const unpromoted_qt = if (opt_cond) |*cond| cond: {
         const cond_tok = cond.node.tok(&p.tree);
         try cond.lvalConversion(p);
+        const unpromoted_qt = cond.qt;
         try cond.usualUnaryConversion(p, cond_tok);
         if (!cond.qt.isInvalid()) switch (kind) {
             .scalar => if (cond.qt.scalarKind(p.comp) == .none) try p.err(cond_tok, .non_scalar_cond, .{cond.qt}),
@@ -5979,7 +6026,7 @@ fn selectionHeader(p: *Parser, kind: enum { scalar, int }) Error!struct { ?Node.
         };
 
         try cond.saveValue(p);
-        break :cond cond.node;
+        break :cond .{ cond.node, unpromoted_qt };
     } else cond: {
         const init = opt_init.?;
         const decl_stmt = init.get(&p.tree).decl_stmt;
@@ -6006,11 +6053,12 @@ fn selectionHeader(p: *Parser, kind: enum { scalar, int }) Error!struct { ?Node.
             } }),
         };
         try res.valueConversion(p);
+        const unpromoted_qt = res.qt;
         if (kind == .int) try res.usualUnaryConversion(p, decl_tok);
-        break :cond res.node;
+        break :cond .{ res.node, unpromoted_qt };
     };
 
-    return .{ opt_init, cond };
+    return .{ opt_init, cond, unpromoted_qt };
 }
 
 /// labeledStmt
@@ -6105,10 +6153,10 @@ fn labeledStmt(p: *Parser) Error!?Node.Index {
             if (@"switch".qt.hasIncompleteSize(p.comp)) break :check; // error already reported for incomplete size
 
             // Coerce to switch condition type
-            try first_item.coerce(p, @"switch".qt, case + 1, .assign);
+            try @"switch".coerceCase(p, &first_item, case + 1);
             try first_item.putValue(p);
             if (second_item) |*item| {
-                try item.coerce(p, @"switch".qt, ellipsis + 1, .assign);
+                try @"switch".coerceCase(p, item, ellipsis + 1);
                 try item.putValue(p);
             }
 
@@ -7459,6 +7507,10 @@ pub const Result = struct {
     }
 
     fn castToInt(res: *Result, p: *Parser, int_qt: QualType, tok: TokenIndex) Error!void {
+        return res.castToIntExtra(p, int_qt, tok, .int_value_changed);
+    }
+
+    fn castToIntExtra(res: *Result, p: *Parser, int_qt: QualType, tok: TokenIndex, overflow_diag: ?Diagnostic) Error!void {
         if (res.qt.isInvalid()) return;
         std.debug.assert(!int_qt.isInvalid());
         if (int_qt.hasIncompleteSize(p.comp)) {
@@ -7509,7 +7561,7 @@ pub const Result = struct {
             const value_change_kind = try res.val.intCast(int_qt, p.comp);
             switch (value_change_kind) {
                 .none => {},
-                .truncated => try p.errValueChanged(tok, .int_value_changed, res.*, old_val, int_qt),
+                .truncated => if (overflow_diag) |diag| try p.errValueChanged(tok, diag, res.*, old_val, int_qt),
                 .sign_changed => try p.err(tok, .sign_conversion, .{ res.qt, int_qt }),
             }
 
@@ -8940,6 +8992,73 @@ fn shufflevector(p: *Parser, builtin_tok: TokenIndex) Error!Result {
     };
 }
 
+/// shuffle : __builtin_shuffle '(' assignExpr ',' assignExpr (',' assignExpr)? ')'
+fn shuffle(p: *Parser, builtin_tok: TokenIndex) Error!Result {
+    const l_paren = try p.expectToken(.l_paren);
+
+    const vec0_tok = p.tok_i;
+    const vec0 = try p.expect(assignExpr);
+    _ = try p.expectToken(.comma);
+    const vec1_tok = p.tok_i;
+    const opt_vec1: ?Result, const mask_tok, const mask = blk: {
+        const first = try p.expect(assignExpr);
+        if (p.eatToken(.comma) == null) {
+            break :blk .{ null, vec1_tok, first };
+        }
+        const mask_tok = p.tok_i;
+        const mask = try p.expect(assignExpr);
+        break :blk .{ first, mask_tok, mask };
+    };
+
+    try p.expectClosing(l_paren, .r_paren);
+
+    const vec0_vector: ?Type.Vector = vector: {
+        if (vec0.qt.isInvalid()) break :vector null;
+        if (vec0.qt.get(p.comp, .vector)) |a| break :vector a;
+
+        try p.err(vec0_tok, .shuffle_arg_vectors, .{});
+        break :vector null;
+    };
+    if (opt_vec1) |vec1| {
+        if (vec0_vector != null and !vec1.qt.isInvalid()) {
+            if (!vec0.qt.eql(vec1.qt, p.comp)) {
+                try p.err(vec0_tok, .shuffle_arg_match, .{});
+            }
+        }
+    }
+    mask: {
+        if (mask.qt.isInvalid()) break :mask;
+        if (mask.qt.get(p.comp, .vector)) |mask_vector| {
+            if (mask_vector.elem.isInt(p.comp)) {
+                if (vec0_vector) |arg_vector| {
+                    if (mask_vector.len != arg_vector.len) {
+                        try p.err(vec0_tok, .shuffle_vector_len, .{});
+                    } else if (mask_vector.elem.bitSizeof(p.comp) != arg_vector.elem.bitSizeof(p.comp)) {
+                        try p.err(vec0_tok, .shuffle_vector_elem_size, .{});
+                    }
+                }
+                break :mask;
+            }
+        }
+        try p.err(mask_tok, .shuffle_mask, .{});
+    }
+
+    const res_qt: QualType = if (vec0_vector != null) vec0.qt else .invalid;
+
+    return .{
+        .qt = res_qt,
+        .node = try p.addNode(.{
+            .builtin_shuffle = .{
+                .builtin_tok = builtin_tok,
+                .qt = res_qt,
+                .vec0 = vec0.node,
+                .vec1 = if (opt_vec1) |vec1| vec1.node else null,
+                .mask = mask.node,
+            },
+        }),
+    };
+}
+
 /// convertvector : __builtin_convertvector '(' assignExpr ',' typeName ')'
 fn convertvector(p: *Parser, builtin_tok: TokenIndex) Error!Result {
     const l_paren = try p.expectToken(.l_paren);
@@ -10230,7 +10349,7 @@ fn checkARMExclusive(
         if (!supported) {
             // "1, 2, 4 or 8" is max 12 bytes
             var buf: [12]u8 = undefined;
-            var writer: std.Io.Writer = .fixed(&buf);
+            var writer: Io.Writer = .fixed(&buf);
             const sizes: [4]u4 = .{ ArmLdrex.b_int, ArmLdrex.h_int, ArmLdrex.w_int, ArmLdrex.d_int };
             for (sizes) |size| {
                 if (mask & size != 0) {
@@ -10643,6 +10762,7 @@ fn checkArrayBounds(p: *Parser, index: Result, array: Result, tok: TokenIndex) !
 ///  | compoundLiteral
 ///  | genericSelection
 ///  | shufflevector
+///  | shuffle
 ///  | convertvector
 ///  | typesCompatible
 ///  | chooseExpr
@@ -10814,6 +10934,7 @@ fn primaryExpr(p: *Parser, eval: bool) Error!?Result {
                         .__builtin_types_compatible_p => return try p.typesCompatible(name_tok),
                         .__builtin_convertvector => return try p.convertvector(name_tok),
                         .__builtin_shufflevector => return try p.shufflevector(name_tok),
+                        .__builtin_shuffle => return try p.shuffle(name_tok),
                         .__builtin_bit_cast => return try p.builtinBitCast(name_tok),
                         else => {},
                     },
@@ -10950,7 +11071,7 @@ fn primaryExpr(p: *Parser, eval: bool) Error!?Result {
             } else if (p.func.qt) |func_qt| {
                 var bfa_buf: [1024]u8 = undefined;
                 var bfa: std.heap.BufferFirstAllocator = .init(&bfa_buf, gpa);
-                var allocating: std.Io.Writer.Allocating = .init(bfa.allocator());
+                var allocating: Io.Writer.Allocating = .init(bfa.allocator());
                 defer allocating.deinit();
 
                 func_qt.printNamed(p.tokSlice(p.func.name), p.comp, &allocating.writer) catch return error.OutOfMemory;
@@ -11443,7 +11564,7 @@ fn bitInt(p: *Parser, base: u8, buf: []const u8, suffix: number_literal.Suffix, 
 
 /// Using an explicit `tok_i` parameter instead of `p.tok_i` makes it easier
 /// to parse numbers in pragma handlers.
-pub fn parseNumberToken(p: *Parser, num: TokenIndex) !Result {
+pub fn parseNumberToken(p: *Parser, num: TokenIndex) Error!Result {
     var number_literal_parser: number_literal.Parser = .{
         .comp = p.comp,
         .literal = p.tokSlice(num),
