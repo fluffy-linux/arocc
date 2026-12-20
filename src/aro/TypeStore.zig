@@ -1395,8 +1395,12 @@ pub const QualType = bitpack struct(u32) {
                 return false;
             },
             .func => |func| {
-                const simple = try func.return_type.printPrologue(comp, desugar, w);
-                if (simple) try w.writeByte(' ');
+                if (func.return_type.isInvalid()) {
+                    try w.writeAll("int ");
+                } else {
+                    const simple = try func.return_type.printPrologue(comp, desugar, w);
+                    if (simple) try w.writeByte(' ');
+                }
                 return false;
             },
             .block => |block| {
@@ -1556,8 +1560,9 @@ pub const QualType = bitpack struct(u32) {
                 try w.writeByte('(');
                 for (func.params, 0..) |param, i| {
                     if (i != 0) try w.writeAll(", ");
-                    _ = try param.qt.printPrologue(comp, desugar, w);
-                    try param.qt.printEpilogue(comp, desugar, w);
+                    const param_qt: QualType = if (param.qt.isInvalid()) .int else param.qt;
+                    _ = try param_qt.printPrologue(comp, desugar, w);
+                    try param_qt.printEpilogue(comp, desugar, w);
                 }
                 if (func.kind != .normal) {
                     if (func.params.len != 0) try w.writeAll(", ");
@@ -1569,7 +1574,9 @@ pub const QualType = bitpack struct(u32) {
                 if (func.cc != .default) {
                     try w.print(" __attribute__(({t}))", .{func.cc});
                 }
-                continue :loop func.return_type.type(comp);
+                if (!func.return_type.isInvalid()) {
+                    continue :loop func.return_type.type(comp);
+                }
             },
             .array => |array| {
                 try w.writeByte('[');
@@ -1642,7 +1649,10 @@ pub const QualType = bitpack struct(u32) {
                 try func.return_type.dump(comp, w);
             },
             .block => |block| {
-                const func = block.func.get(comp, .func).?; // `validateExtra` ensures this invariant
+                const func: Type.Func = if (!block.func.isInvalid())
+                    block.func.get(comp, .func).? // `validateExtra` ensures this invariant
+                else
+                    .placeholder;
                 try w.writeAll("block (");
                 for (func.params, 0..) |param, i| {
                     if (i != 0) try w.writeAll(", ");
@@ -1847,6 +1857,13 @@ pub const Type = union(enum) {
         params: []const Param,
         cc: CallingConvention = .default,
 
+        /// Placeholder / stand-in for invalid functions (e.g. parsing failure or invalid return type)
+        pub const placeholder: Func = .{
+            .return_type = .int,
+            .kind = .old_style,
+            .params = &.{},
+        };
+
         pub const Kind = enum(u2) {
             /// int foo(int bar, char baz) and int (void)
             normal,
@@ -1998,18 +2015,12 @@ pub const Type = union(enum) {
             field_decl: Node.OptIndex = .null,
 
             pub const Layout = extern struct {
-                /// `offset_bits` and `size_bits` should both be INVALID if and only if the field
-                /// is an unnamed bitfield. There is no way to reference an unnamed bitfield in C, so
-                /// there should be no way to observe these values. If it is used, this value will
-                /// maximize the chance that a safety-checked overflow will occur.
-                const INVALID = std.math.maxInt(u64);
-
                 /// The offset of the field, in bits, from the start of the struct.
-                offset_bits: u64 align(4) = INVALID,
+                offset_bits: u64 align(4),
                 /// The size, in bits, of the field.
                 ///
                 /// For bit-fields, this is the width of the field.
-                size_bits: u64 align(4) = INVALID,
+                size_bits: u64 align(4),
             };
         };
 
@@ -2065,6 +2076,7 @@ pub const Type = union(enum) {
             pub const Item = union(enum) {
                 field: Field,
                 bitfield_start: u64,
+                bitfield_padding: u64,
                 bitfield_end,
             };
 
@@ -2099,6 +2111,13 @@ pub const Type = union(enum) {
                         it.field_i += 1;
                         it.bitfield_start_offset = null;
                         return .bitfield_end;
+                    }
+
+                    // Unnamed bitfield acts as padding.
+                    if (field.name_tok == 0) {
+                        it.bitfield_start_offset = it.bitfield_start_offset.? + width;
+                        it.field_i += 1;
+                        return .{ .bitfield_padding = width };
                     }
 
                     // If this field's offset is greater than the maximum
@@ -2976,6 +2995,11 @@ pub fn dumpLayouts(comp: *const Compilation, term: std.Io.Terminal) std.Io.Termi
                 .bitfield_end => {
                     try term.setColor(ATTRIBUTE);
                     try w.writeAll("\n  }");
+                    continue;
+                },
+                .bitfield_padding => |size| {
+                    try term.setColor(ATTRIBUTE);
+                    try w.print("\n    padding({d})", .{size});
                     continue;
                 },
                 .bitfield_start => |size| {
